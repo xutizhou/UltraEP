@@ -151,6 +151,78 @@ def transformer_layer(hidden, manager, layer_id):
     return residual + out
 ```
 
+### 3. Communication-only integration
+
+Frameworks may keep placement and rerouting in an external load balancer while
+using UltraEP only for expert communication. Register final framework-owned
+master tensors once, then pass the load balancer's CUDA `int32` maps directly to
+`transfer`; UltraEP builds its task list on device and does not create a host
+route plan.
+
+```python
+manager.register_master_tensors(
+    layer_id,
+    fc1_weights,               # one contiguous tensor per local master
+    fc2_weights,
+    fc1_weight_scales=fc1_scales,
+    fc2_weight_scales=fc2_scales,
+)
+staging = manager.replica_staging_buffers
+
+# Optionally collect framework-computed local loads with UltraEP's NVSHMEM
+# backend, then pass the device-resident matrix to the external load balancer.
+# The top-k variant fuses local histogram + NVSHMEM fcollect in one native call.
+collected = manager.collect_topk_loads(logical_topk_ids)  # [tokens, top-k], int64
+logical_loads_per_rank = collected.current_stream_wait()  # [EP size, logical experts]
+placement = load_balancer.compute_placement(logical_loads_per_rank)
+
+transferred = manager.transfer(
+    layer_id,
+    physical_to_logical_map,   # [global physical experts], CUDA int32
+    logical_to_physical_map,   # [logical experts, EP size], CUDA int32
+    logical_replica_counts,    # [logical experts], CUDA int32
+)
+
+# Token dispatch and other independent work may overlap the transfer.
+dispatch_output = dispatch(hidden, routed_topk)
+with torch.cuda.stream(replica_copy_stream):
+    transferred.current_stream_wait()
+    materialize_framework_replicas(staging)
+    copy_done = replica_copy_stream.record_event()
+
+# The staging allocation is shared by all layers. Order its next reuse after
+# the framework has finished reading it.
+torch.cuda.current_stream().wait_event(copy_done)
+```
+
+`collect_loads` and `transfer` are collective across the EP group and every rank
+must call each operation in the same order. `collect_loads` accepts an existing
+local int32 histogram; `collect_topk_loads` fuses that histogram with the same
+NVSHMEM fcollect. Both return one borrowed manager-owned result view; enqueue
+all consumers before the next collection or internal placement update
+overwrites it, and do not retain it after `manager.close()`. `transfer` is
+always asynchronous and keeps
+the placement tensors alive through the returned handle. Its ready event means
+that every rank has finished remote writes into this rank's staging buffers. The
+current CUDA stream is always a dependency; `previous_event`, when supplied, is
+an additional dependency.
+
+External placement must preserve UltraEP's fixed layout contract: every rank's
+first `num_local_master_experts` physical slots are its inherent masters;
+`logical_to_physical_map[:, 0]` contains those masters; remaining valid entries
+form a contiguous prefix described by `logical_replica_counts`; replicas use
+only redundant slots, place a logical expert at most once per rank, and stay in
+the master's NVLink domain.
+
+The manager retains registered master tensors, so registration must happen after
+the framework's final weight transforms and must be repeated if storage is
+replaced. `replica_staging_buffers` remains valid only until `manager.close()`.
+All ranks must call `close()` in the same order after outstanding transfers and
+staging consumers complete. The call is explicit, collective, and idempotent.
+
+`weight_sync_from_placement` remains available as a compatibility wrapper around
+the public transfer API.
+
 ## Tests
 
 UltraEP provides two test entrypoints. `test_solving.py` runs a single-GPU placement/reroute solving with synthesized Zipf-distributed expert loads at target rank-level imbalance ratios (max/mean). `test_e2e.py` runs the distributed runtime path and further evaluates communication kernels for latency and bitwise correctness.

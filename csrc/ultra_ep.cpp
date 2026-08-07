@@ -1,7 +1,9 @@
 #include "ultra_ep.hpp"
 
 #include <algorithm>
+#include <c10/cuda/CUDAGuard.h>
 #include <cstdio>
+#include <limits>
 
 namespace ultra_ep {
 
@@ -370,6 +372,14 @@ Manager::Manager(const int& num_layers,
     if (local_ready_flag_count > 0) {
         CUDA_RUNTIME_CHECK(cudaMemset(local_weight_sync_ready_flags, 0, local_ready_flag_count * sizeof(uint64_t)));
     }
+    local_weight_sync_done_epochs = reinterpret_cast<uint64_t*>(
+        nvshmem::alloc(static_cast<size_t>(runtime::num_nvl_ranks) * sizeof(uint64_t),
+                       kernels::kNumTMAAlignBytes));
+    EP_HOST_ASSERT(local_weight_sync_done_epochs != nullptr &&
+                   "Failed to allocate NVSHMEM done-epoch buffer for weight sync");
+    CUDA_RUNTIME_CHECK(cudaMemset(local_weight_sync_done_epochs,
+                                  0,
+                                  static_cast<size_t>(runtime::num_nvl_ranks) * sizeof(uint64_t)));
 
     // Grad buffer only needed for training
     if (is_train) {
@@ -426,7 +436,6 @@ Manager::Manager(const int& num_layers,
                                   global_weight_sync_ready_flag_ptrs,
                                   kernels::kMaxNvlDomainSize * sizeof(uint64_t*),
                                   cudaMemcpyHostToDevice));
-
     // Allocate intermediate buffers for task-build and persistent kernels.
     CUDA_RUNTIME_CHECK(
         cudaMalloc((void**)&_grad_reduce_tasks, kernels::kMaxGradReduceTaskCount * sizeof(kernels::GradReduceTask)));
@@ -559,6 +568,10 @@ void Manager::destroy() {
         nvshmem::free(local_weight_sync_ready_flags);
         local_weight_sync_ready_flags = nullptr;
     }
+    if (local_weight_sync_done_epochs != nullptr) {
+        nvshmem::free(local_weight_sync_done_epochs);
+        local_weight_sync_done_epochs = nullptr;
+    }
     if (local_replica_grad_buffer != nullptr) {
         nvshmem::free(local_replica_grad_buffer);
         local_replica_grad_buffer = nullptr;
@@ -631,7 +644,6 @@ void Manager::destroy() {
         CUDA_RUNTIME_CHECK(cudaFree(_remote_ready_flag_ptrs));
         _remote_ready_flag_ptrs = nullptr;
     }
-
     // Free sparse reroute counters
     CUDA_RUNTIME_CHECK(cudaFree(_reroute_sparse_counters));
     _reroute_sparse_counters = nullptr;
@@ -663,6 +675,62 @@ void Manager::wait_for_placement_ready(const int layer_id, const at::cuda::CUDAS
         return;
     }
     stream_wait(stream, placement_ready_events_[slot].value());
+}
+
+std::optional<EventHandle> Manager::finish_load_fcollect(const at::cuda::CUDAStream& compute_stream, bool async) {
+    nvshmem::int32_fcollect(
+        expert_loads_per_rank, local_expert_loads, num_global_logical_experts, comm_stream.stream());
+    if (async) {
+        return EventHandle(comm_stream);
+    }
+    if (compute_stream.id() != comm_stream.id()) {
+        stream_wait(compute_stream, comm_stream);
+    }
+    return std::nullopt;
+}
+
+std::optional<EventHandle> Manager::fcollect_loads(torch::Tensor& local_loads, bool async) {
+    EP_HOST_ASSERT(is_available());
+    EP_HOST_ASSERT(local_loads.is_cuda() && local_loads.dtype() == torch::kInt32);
+    EP_HOST_ASSERT(local_loads.get_device() == runtime::device_id);
+    EP_HOST_ASSERT(local_loads.dim() == 1 && local_loads.numel() == num_global_logical_experts);
+    EP_HOST_ASSERT(local_loads.is_contiguous());
+
+    const c10::cuda::CUDAGuard device_guard(local_loads.device());
+    auto compute_stream = at::cuda::getCurrentCUDAStream(runtime::device_id);
+    if (compute_stream.id() != comm_stream.id()) {
+        stream_wait(comm_stream, compute_stream);
+    }
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(local_expert_loads,
+                                       local_loads.data_ptr<int32_t>(),
+                                       num_global_logical_experts * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice,
+                                       comm_stream.stream()));
+    return finish_load_fcollect(compute_stream, async);
+}
+
+std::optional<EventHandle> Manager::fcollect_topk_loads(torch::Tensor& topk_ids, bool async) {
+    EP_HOST_ASSERT(is_available());
+    EP_HOST_ASSERT(topk_ids.is_cuda() && topk_ids.dtype() == torch::kInt64);
+    EP_HOST_ASSERT(topk_ids.get_device() == runtime::device_id);
+    EP_HOST_ASSERT(topk_ids.dim() == 2 && topk_ids.is_contiguous());
+    EP_HOST_ASSERT(topk_ids.size(0) <= std::numeric_limits<int>::max());
+    EP_HOST_ASSERT(topk_ids.size(1) <= std::numeric_limits<int>::max());
+    EP_HOST_ASSERT(topk_ids.size(0) == 0 ||
+                   topk_ids.size(1) <= std::numeric_limits<int>::max() / topk_ids.size(0));
+
+    const c10::cuda::CUDAGuard device_guard(topk_ids.device());
+    auto compute_stream = at::cuda::getCurrentCUDAStream(runtime::device_id);
+    if (compute_stream.id() != comm_stream.id()) {
+        stream_wait(comm_stream, compute_stream);
+    }
+    kernels::topk_local_sum(topk_ids.data_ptr<int64_t>(),
+                            static_cast<int>(topk_ids.size(0)),
+                            static_cast<int>(topk_ids.size(1)),
+                            num_global_logical_experts,
+                            local_expert_loads,
+                            comm_stream.stream());
+    return finish_load_fcollect(compute_stream, async);
 }
 
 void Manager::update_placement(const int& layer_id, torch::Tensor& routing_map) {
@@ -1099,17 +1167,119 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
                                                 torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
                                                 std::optional<EventHandle>& previous_event,
                                                 bool async) {
+    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
+        placement.get_device_ptrs(layer_id);
+    return weight_sync_impl(physical_to_logical_map,
+                            logical_to_physical_map,
+                            logical_replica_counts,
+                            local_master_fc1_weight_ptr_tensor,
+                            local_master_fc2_weight_ptr_tensor,
+                            local_master_fc1_weight_scale_ptr_tensor,
+                            local_master_fc2_weight_scale_ptr_tensor,
+                            false,
+                            previous_event,
+                            async,
+                            true,
+                            nullptr);
+}
+
+std::optional<EventHandle> Manager::weight_sync_from_placement(
+    torch::Tensor& physical_to_logical_map,
+    torch::Tensor& logical_to_physical_map,
+    torch::Tensor& logical_replica_counts,
+    torch::Tensor& local_master_fc1_weight_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_ptr_tensor,
+    torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+    std::optional<EventHandle>& previous_event,
+    bool async) {
+    return std::get<0>(weight_sync_from_placement_scoped(physical_to_logical_map,
+                                                        logical_to_physical_map,
+                                                        logical_replica_counts,
+                                                        local_master_fc1_weight_ptr_tensor,
+                                                        local_master_fc2_weight_ptr_tensor,
+                                                        local_master_fc1_weight_scale_ptr_tensor,
+                                                        local_master_fc2_weight_scale_ptr_tensor,
+                                                        previous_event,
+                                                        async,
+                                                        true));
+}
+
+std::tuple<std::optional<EventHandle>, uint64_t> Manager::weight_sync_from_placement_scoped(
+    torch::Tensor& physical_to_logical_map,
+    torch::Tensor& logical_to_physical_map,
+    torch::Tensor& logical_replica_counts,
+    torch::Tensor& local_master_fc1_weight_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_ptr_tensor,
+    torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+    std::optional<EventHandle>& previous_event,
+    bool async,
+    bool global_completion) {
+    EP_HOST_ASSERT(physical_to_logical_map.is_cuda());
+    EP_HOST_ASSERT(logical_to_physical_map.is_cuda());
+    EP_HOST_ASSERT(logical_replica_counts.is_cuda());
+    EP_HOST_ASSERT(physical_to_logical_map.scalar_type() == torch::kInt32);
+    EP_HOST_ASSERT(logical_to_physical_map.scalar_type() == torch::kInt32);
+    EP_HOST_ASSERT(logical_replica_counts.scalar_type() == torch::kInt32);
+    EP_HOST_ASSERT(physical_to_logical_map.is_contiguous());
+    EP_HOST_ASSERT(logical_to_physical_map.is_contiguous());
+    EP_HOST_ASSERT(logical_replica_counts.is_contiguous());
+    EP_HOST_ASSERT(physical_to_logical_map.numel() == num_global_physical_experts);
+    EP_HOST_ASSERT(logical_to_physical_map.numel() ==
+                   static_cast<int64_t>(num_global_logical_experts) * runtime::num_ranks);
+    EP_HOST_ASSERT(logical_replica_counts.numel() == num_global_logical_experts);
+    EP_HOST_ASSERT(physical_to_logical_map.get_device() == runtime::device_id);
+    EP_HOST_ASSERT(logical_to_physical_map.get_device() == runtime::device_id);
+    EP_HOST_ASSERT(logical_replica_counts.get_device() == runtime::device_id);
+
+    uint64_t transfer_epoch = 0;
+    auto event = weight_sync_impl(physical_to_logical_map.data_ptr<int32_t>(),
+                                  logical_to_physical_map.data_ptr<int32_t>(),
+                                  logical_replica_counts.data_ptr<int32_t>(),
+                                  local_master_fc1_weight_ptr_tensor,
+                                  local_master_fc2_weight_ptr_tensor,
+                                  local_master_fc1_weight_scale_ptr_tensor,
+                                  local_master_fc2_weight_scale_ptr_tensor,
+                                  true,
+                                  previous_event,
+                                  async,
+                                  global_completion,
+                                  &transfer_epoch);
+    return {event, transfer_epoch};
+}
+
+std::optional<EventHandle> Manager::weight_sync_impl(
+    int32_t* physical_to_logical_map,
+    int32_t* logical_to_physical_map,
+    int32_t* logical_replica_counts,
+    torch::Tensor& local_master_fc1_weight_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_ptr_tensor,
+    torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+    torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+    bool wait_for_current_stream,
+    std::optional<EventHandle>& previous_event,
+    bool async,
+    bool global_completion,
+    uint64_t* transfer_epoch) {
     EP_HOST_ASSERT(is_available());
 
     auto compute_stream = at::cuda::getCurrentCUDAStream();
     std::optional<EventHandle> event;
-    // Wait for previous event to be finished
+    // External placement tensors are commonly produced immediately before this
+    // call.  Their current-stream dependency remains required even when an
+    // independent previous event is also supplied.
+    if (wait_for_current_stream || !previous_event.has_value()) {
+        if (comm_stream.id() != compute_stream.id()) {
+            stream_wait(comm_stream, compute_stream);
+        }
+        if (relay_stream.id() != compute_stream.id()) {
+            stream_wait(relay_stream, compute_stream);
+        }
+    }
     if (previous_event.has_value()) {
         stream_wait(comm_stream, previous_event.value());
         stream_wait(relay_stream, previous_event.value());
-    } else {
-        stream_wait(comm_stream, compute_stream);
-        stream_wait(relay_stream, compute_stream);
     }
 
     EP_HOST_ASSERT(local_master_fc1_weight_ptr_tensor.dtype() == torch::kInt64);
@@ -1127,6 +1297,9 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
     const bool enable_relay_stages = weight_sync_plan_mode_ != static_cast<int>(kernels::WeightSyncPlanMode::kDirect) &&
         num_local_redundant_experts > 0 && runtime::num_nvl_ranks > 2;
     const uint64_t current_epoch = ++_weight_sync_epoch;
+    if (transfer_epoch != nullptr) {
+        *transfer_epoch = current_epoch;
+    }
     bool launched_stage2 = false;
 
     EP_HOST_ASSERT(local_master_fc1_weight_ptr_tensor.is_cuda());
@@ -1138,8 +1311,6 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
     int64_t* local_master_fc2_weight_scale_ptrs =
         expert_weight_scale_total_numel > 0 ? local_master_fc2_weight_scale_ptr_tensor.data_ptr<int64_t>() : nullptr;
 
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
     kernels::build_weight_sync_task_lists(_task_build_config,
                                           physical_to_logical_map,
                                           logical_to_physical_map,
@@ -1200,6 +1371,26 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
         stream_wait(comm_stream, relay_stream);
     }
 
+    if (global_completion) {
+        // Backward-compatible completion: all PEs reach this stream-ordered
+        // barrier only after their weight-sync kernels and remote stores finish.
+        nvshmem::barrier(false, comm_stream.stream());
+    } else {
+        // Outgoing completion deliberately avoids a standalone global barrier.
+        // Complete this rank's direct remote stores, then publish one release
+        // epoch to each peer on the same stream. Consumers acquire all sender
+        // slots immediately before reading their local staging buffers.
+        const int domain_base_rank = runtime::rank_idx - runtime::nvl_rank_idx;
+        uint64_t* sender_epoch = local_weight_sync_done_epochs + runtime::nvl_rank_idx;
+        nvshmem::quiet(comm_stream.stream());
+        for (int peer = 0; peer < runtime::num_nvl_ranks; ++peer) {
+            nvshmem::signal_set(sender_epoch,
+                                current_epoch,
+                                domain_base_rank + peer,
+                                comm_stream.stream());
+        }
+    }
+
     // Wait streams
     if (async) {
         event = EventHandle(comm_stream);
@@ -1208,6 +1399,21 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
     }
 
     return event;
+}
+
+void Manager::wait_for_weight_sync_incoming(const uint64_t& epoch) {
+    EP_HOST_ASSERT(is_available());
+    EP_HOST_ASSERT(epoch > 0);
+    // Replica staging is shared across transfers, so only the latest epoch can
+    // still name the contents. Reject stale handles before enqueueing waits.
+    EP_HOST_ASSERT(epoch == _weight_sync_epoch);
+    const auto stream = at::cuda::getCurrentCUDAStream().stream();
+    for (int sender = 0; sender < runtime::num_nvl_ranks; ++sender) {
+        nvshmem::signal_wait_until(local_weight_sync_done_epochs + sender,
+                                  NVSHMEM_CMP_EQ,
+                                  epoch,
+                                  stream);
+    }
 }
 
 }  // namespace ultra_ep

@@ -165,6 +165,9 @@ class Manager {
     int* _relay_task_metadata = nullptr;
     int* _relay_global_tile_counter = nullptr;
     uint64_t* local_weight_sync_ready_flags = nullptr;
+    // Symmetric [num_nvl_ranks] array. Slot i contains the latest transfer
+    // epoch for which NVL-domain rank i completed all writes into this rank.
+    uint64_t* local_weight_sync_done_epochs = nullptr;
     uint64_t _weight_sync_epoch = 0;
 
     // Task metadata: [total_tasks, total_tiles], written by task-build kernels and
@@ -207,6 +210,20 @@ class Manager {
     int placement_sync_slot(const int layer_id) const { return is_train ? layer_id : 0; }
     void record_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream);
     void wait_for_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream) const;
+    std::optional<EventHandle> finish_load_fcollect(const at::cuda::CUDAStream& compute_stream, bool async);
+    std::optional<EventHandle> weight_sync_impl(
+        int32_t* physical_to_logical_map,
+        int32_t* logical_to_physical_map,
+        int32_t* logical_replica_counts,
+        torch::Tensor& local_master_fc1_weight_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_ptr_tensor,
+        torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+        bool wait_for_current_stream,
+        std::optional<EventHandle>& previous_event,
+        bool async,
+        bool global_completion,
+        uint64_t* transfer_epoch);
 
 public:
     Manager(const int& num_layers,
@@ -260,6 +277,41 @@ public:
                                            torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
                                            std::optional<EventHandle>& previous_event,
                                            bool async);
+    // Sync weights using placement tensors owned by an external load balancer.
+    // All placement tensors stay device-resident; no host route plan is built.
+    std::optional<EventHandle> weight_sync_from_placement(
+        torch::Tensor& physical_to_logical_map,
+        torch::Tensor& logical_to_physical_map,
+        torch::Tensor& logical_replica_counts,
+        torch::Tensor& local_master_fc1_weight_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_ptr_tensor,
+        torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+        std::optional<EventHandle>& previous_event,
+        bool async);
+    // Variant used by the public Python transfer handle. Global completion
+    // preserves weight_sync_from_placement semantics; outgoing completion
+    // returns after this rank has published its done epoch to every NVL peer.
+    std::tuple<std::optional<EventHandle>, uint64_t> weight_sync_from_placement_scoped(
+        torch::Tensor& physical_to_logical_map,
+        torch::Tensor& logical_to_physical_map,
+        torch::Tensor& logical_replica_counts,
+        torch::Tensor& local_master_fc1_weight_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_ptr_tensor,
+        torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
+        torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
+        std::optional<EventHandle>& previous_event,
+        bool async,
+        bool global_completion);
+    // Enqueue exact-epoch NVSHMEM signal waits for all incoming writers of one
+    // outgoing-scoped transfer. No CPU synchronization is performed.
+    void wait_for_weight_sync_incoming(const uint64_t& epoch);
+
+    // Collect one int32 logical-expert load vector from every EP rank through
+    // UltraEP's NVSHMEM backend. The returned tensor view is manager-owned.
+    std::optional<EventHandle> fcollect_loads(torch::Tensor& local_loads, bool async);
+    // Fused sparse histogram + fcollect path for latency-sensitive routers.
+    std::optional<EventHandle> fcollect_topk_loads(torch::Tensor& topk_ids, bool async);
 
     // Update expert placement for a single layer based on real-time load statistics.
     // routing_map: [num_tokens, num_global_logical_experts], bool, logical routing map.
@@ -317,6 +369,12 @@ public:
     torch::Tensor get_logical_instance_quota_tensor() const { return placement.logical_instance_quota; }
     torch::Tensor get_logical_instance_quota_prefix_tensor() const { return placement.logical_instance_quota_prefix; }
     torch::Tensor get_rank_quota_prefix_tensor() const { return placement.rank_quota_prefix; }
+    torch::Tensor get_expert_loads_per_rank_tensor() const {
+        return make_tensor_from_buffer(expert_loads_per_rank,
+                                       {runtime::num_ranks, num_global_logical_experts},
+                                       torch::kInt32,
+                                       torch::Device(torch::kCUDA, runtime::device_id));
+    };
     torch::Tensor get_global_logical_expert_loads_tensor() const {
         return make_tensor_from_buffer(global_logical_expert_loads,
                                        {num_global_logical_experts},
@@ -402,6 +460,40 @@ static void register_apis(pybind11::module_& m) {
              pybind11::arg("local_master_fc2_weight_scale_ptr_tensor"),
              pybind11::arg("previous_event"),
              pybind11::arg("async_finish"))
+        .def("weight_sync_from_placement",
+             &Manager::weight_sync_from_placement,
+             pybind11::arg("physical_to_logical_map"),
+             pybind11::arg("logical_to_physical_map"),
+             pybind11::arg("logical_replica_counts"),
+             pybind11::arg("local_master_fc1_weight_ptr_tensor"),
+             pybind11::arg("local_master_fc2_weight_ptr_tensor"),
+             pybind11::arg("local_master_fc1_weight_scale_ptr_tensor"),
+             pybind11::arg("local_master_fc2_weight_scale_ptr_tensor"),
+             pybind11::arg("previous_event"),
+             pybind11::arg("async_finish"))
+        .def("weight_sync_from_placement_scoped",
+             &Manager::weight_sync_from_placement_scoped,
+             pybind11::arg("physical_to_logical_map"),
+             pybind11::arg("logical_to_physical_map"),
+             pybind11::arg("logical_replica_counts"),
+             pybind11::arg("local_master_fc1_weight_ptr_tensor"),
+             pybind11::arg("local_master_fc2_weight_ptr_tensor"),
+             pybind11::arg("local_master_fc1_weight_scale_ptr_tensor"),
+             pybind11::arg("local_master_fc2_weight_scale_ptr_tensor"),
+             pybind11::arg("previous_event"),
+             pybind11::arg("async_finish"),
+             pybind11::arg("global_completion"))
+        .def("wait_for_weight_sync_incoming",
+             &Manager::wait_for_weight_sync_incoming,
+             pybind11::arg("epoch"))
+        .def("fcollect_loads",
+             &Manager::fcollect_loads,
+             pybind11::arg("local_loads"),
+             pybind11::arg("async_finish"))
+        .def("fcollect_topk_loads",
+             &Manager::fcollect_topk_loads,
+             pybind11::arg("topk_ids"),
+             pybind11::arg("async_finish"))
         .def("set_weight_sync_plan_mode", &Manager::set_weight_sync_plan_mode)
         .def("set_grad_reduce_deterministic", &Manager::set_grad_reduce_deterministic)
         .def("get_comm_stream", &Manager::get_comm_stream)
@@ -422,6 +514,7 @@ static void register_apis(pybind11::module_& m) {
         .def("get_logical_instance_quota_tensor", &Manager::get_logical_instance_quota_tensor)
         .def("get_logical_instance_quota_prefix_tensor", &Manager::get_logical_instance_quota_prefix_tensor)
         .def("get_rank_quota_prefix_tensor", &Manager::get_rank_quota_prefix_tensor)
+        .def("get_expert_loads_per_rank_tensor", &Manager::get_expert_loads_per_rank_tensor)
         .def("get_global_logical_expert_loads_tensor", &Manager::get_global_logical_expert_loads_tensor);
 
     m.def(

@@ -19,7 +19,7 @@ class EventHandle:
     def __init__(
         self,
         event: Optional[EventHandle_C] = None,
-        extra_tensors: Optional[Tuple[torch.Tensor]] = None,
+        extra_tensors: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> None:
         """
         Initialize the class.

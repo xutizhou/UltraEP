@@ -137,7 +137,14 @@ def make_probs(routing_map: torch.Tensor):
 
 
 def expected_replica_weights(
-    manager, args, layer_id, before_data, before_fc1_scales, before_fc2_scales
+    manager,
+    args,
+    layer_id,
+    before_data,
+    before_fc1_scales,
+    before_fc2_scales,
+    physical_to_logical_map=None,
+    logical_to_physical_map=None,
 ):
     rank = dist.get_rank()
     num_local_physical = manager.num_local_physical_experts
@@ -147,7 +154,11 @@ def expected_replica_weights(
         + args.num_local_master
         + torch.arange(args.num_redundant_experts_per_rank, device=placement_device)
     )
-    logical = manager.physical_to_logical_map[layer_id, local_replica_phys]
+    if physical_to_logical_map is None:
+        physical_to_logical_map = manager.physical_to_logical_map[layer_id]
+    if logical_to_physical_map is None:
+        logical_to_physical_map = manager.logical_to_physical_map[layer_id]
+    logical = physical_to_logical_map[local_replica_phys]
     valid = logical >= 0
     expected_data = before_data.clone()
     expected_fc1_scales = before_fc1_scales.clone()
@@ -155,7 +166,7 @@ def expected_replica_weights(
     if not bool(valid.any().item()):
         return expected_data, expected_fc1_scales, expected_fc2_scales
 
-    master_phys = manager.logical_to_physical_map[layer_id, logical.clamp_min(0), 0]
+    master_phys = logical_to_physical_map[logical.clamp_min(0), 0]
     for local_replica_idx in torch.nonzero(valid, as_tuple=False).flatten().tolist():
         gid = int(master_phys[local_replica_idx].item())
         expected_data[local_replica_idx, : args.expert_fc1_numel] = (
@@ -180,6 +191,79 @@ def expected_replica_weights(
                 args.weight_scale_dtype,
             )
     return expected_data, expected_fc1_scales, expected_fc2_scales
+
+
+def make_external_placement(manager, args, layer_id):
+    """Build a legal placement that is independent of manager-owned maps."""
+
+    num_ranks = manager.num_ranks
+    num_local_master = args.num_local_master
+    num_local_physical = manager.num_local_physical_experts
+    num_logical = manager.num_global_logical_experts
+    p2l = torch.full((manager.num_global_physical_experts,), -1, dtype=torch.int32)
+    l2p = torch.full((num_logical, num_ranks), -1, dtype=torch.int32)
+    counts = torch.ones((num_logical,), dtype=torch.int32)
+    next_replica_index = [1] * num_logical
+
+    for logical_id in range(num_logical):
+        master_rank, local_master = divmod(logical_id, num_local_master)
+        master_physical = master_rank * num_local_physical + local_master
+        p2l[master_physical] = logical_id
+        l2p[logical_id, 0] = master_physical
+
+    domain_size = manager.nvl_domain_size
+    for target_rank in range(num_ranks):
+        domain_start = (target_rank // domain_size) * domain_size
+        domain_end = min(domain_start + domain_size, num_ranks)
+        candidates = [
+            logical_id
+            for logical_id in range(
+                domain_start * num_local_master,
+                domain_end * num_local_master,
+            )
+            if logical_id // num_local_master != target_rank
+        ]
+        for replica_offset, logical_id in enumerate(
+            candidates[: manager.num_local_redundant_experts]
+        ):
+            physical_id = (
+                target_rank * num_local_physical + num_local_master + replica_offset
+            )
+            replica_index = next_replica_index[logical_id]
+            p2l[physical_id] = logical_id
+            l2p[logical_id, replica_index] = physical_id
+            next_replica_index[logical_id] += 1
+            counts[logical_id] += 1
+
+    # The test must exercise the external map rather than accidentally matching
+    # the manager-owned placement. If the legal deterministic candidate happens
+    # to be identical, leave one scratch slot unused and compact its inverse row.
+    internal_p2l = manager.physical_to_logical_map[layer_id].cpu()
+    if torch.equal(p2l, internal_p2l):
+        for physical_id in range(manager.num_global_physical_experts):
+            if physical_id % num_local_physical < num_local_master:
+                continue
+            logical_id = int(p2l[physical_id].item())
+            if logical_id < 0:
+                continue
+            replica_count = int(counts[logical_id].item())
+            inverse_row = l2p[logical_id]
+            replica_index = int(
+                torch.nonzero(
+                    inverse_row[:replica_count] == physical_id, as_tuple=False
+                )[0].item()
+            )
+            p2l[physical_id] = -1
+            if replica_index + 1 < replica_count:
+                inverse_row[replica_index : replica_count - 1] = inverse_row[
+                    replica_index + 1 : replica_count
+                ].clone()
+            inverse_row[replica_count - 1] = -1
+            counts[logical_id] -= 1
+            break
+
+    device = manager.physical_to_logical_map.device
+    return p2l.to(device), l2p.to(device), counts.to(device)
 
 
 def expected_master_grads(manager, args, layer_id, fc1_grads, fc2_grads):
@@ -270,6 +354,69 @@ def run_update_and_reroute(manager, args, layer_id, routing_map, probs):
     return expanded_probs, expanded_routing
 
 
+def run_load_collection(manager, args):
+    rank = dist.get_rank()
+    logical = manager.num_global_logical_experts
+    local = torch.arange(logical, dtype=torch.int32, device="cuda").add_(rank * logical)
+    collected = manager.collect_loads(local)
+    assert collected.loads_per_rank is manager.logical_loads_per_rank
+    gathered = collected.current_stream_wait()
+    expected = torch.arange(
+        dist.get_world_size() * logical,
+        dtype=torch.int32,
+        device="cuda",
+    ).view(dist.get_world_size(), logical)
+    assert torch.equal(gathered, expected), (
+        f"NVSHMEM load fcollect mismatch on rank {rank}: "
+        f"actual={gathered.cpu().tolist()} expected={expected.cpu().tolist()}"
+    )
+
+    topk_ids = torch.tensor(
+        [[rank % logical, (rank + 1) % logical]],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    gathered_topk = manager.collect_topk_loads(topk_ids).current_stream_wait()
+    expected_topk = torch.zeros(
+        (dist.get_world_size(), logical), dtype=torch.int32, device="cuda"
+    )
+    for source_rank in range(dist.get_world_size()):
+        expected_topk[source_rank, source_rank % logical] += 1
+        expected_topk[source_rank, (source_rank + 1) % logical] += 1
+    assert torch.equal(gathered_topk, expected_topk), (
+        f"fused top-k load fcollect mismatch on rank {rank}: "
+        f"actual={gathered_topk.cpu().tolist()} "
+        f"expected={expected_topk.cpu().tolist()}"
+    )
+
+    producer_stream = torch.cuda.Stream()
+    consumer_stream = torch.cuda.Stream()
+    producer_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer_stream):
+        streamed_topk_ids = torch.tensor(
+            [[rank % logical, (rank + 2) % logical]],
+            dtype=torch.int64,
+            device="cuda",
+        )
+        streamed = manager.collect_topk_loads(streamed_topk_ids)
+    with torch.cuda.stream(consumer_stream):
+        streamed.current_stream_wait()
+        streamed_snapshot = streamed.loads_per_rank.clone()
+        consumer_done = consumer_stream.record_event()
+    torch.cuda.current_stream().wait_event(consumer_done)
+    expected_streamed = torch.zeros_like(expected_topk)
+    for source_rank in range(dist.get_world_size()):
+        expected_streamed[source_rank, source_rank % logical] += 1
+        expected_streamed[source_rank, (source_rank + 2) % logical] += 1
+    assert torch.equal(streamed_snapshot, expected_streamed), (
+        f"non-default stream fcollect mismatch on rank {rank}: "
+        f"actual={streamed_snapshot.cpu().tolist()} "
+        f"expected={expected_streamed.cpu().tolist()}"
+    )
+    dist.barrier()
+    print_rank0("NVSHMEM logical-load fcollect APIs: bitwise PASS")
+
+
 def run_weight_sync(manager, args, layer_id, plan_mode: str):
     manager.set_weight_sync_plan_mode(plan_mode)
     fc1_weights = [
@@ -313,20 +460,27 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
             )
             for local_idx in range(args.num_local_master)
         ]
-    dummy_grads = [
-        torch.empty(0, device="cuda", dtype=args.grad_dtype)
-        for _ in range(args.num_local_master)
-    ]
-    manager.construct_local_master_ptr_pool(
+    manager.register_master_tensors(
         layer_id,
         fc1_weights,
         fc2_weights,
-        dummy_grads,
-        dummy_grads,
         fc1_weight_scales=fc1_scales,
         fc2_weight_scales=fc2_scales,
     )
+    staging = manager.replica_staging_buffers
     replica = manager.local_replica_weight_buffer
+    assert staging.fc1_weight is manager.local_replica_fc1_weight_buffer
+    assert staging.fc2_weight is manager.local_replica_fc2_weight_buffer
+    assert staging.fc1_weight_scale is (
+        manager.local_replica_fc1_weight_scale_buffer
+        if args.expert_weight_scale_total_numel > 0
+        else None
+    )
+    assert staging.fc2_weight_scale is (
+        manager.local_replica_fc2_weight_scale_buffer
+        if args.expert_weight_scale_total_numel > 0
+        else None
+    )
     assert bitwise_equal(
         manager.local_replica_fc1_weight_buffer, replica[:, : args.expert_fc1_numel]
     )
@@ -354,9 +508,199 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
     scales_ok = bitwise_equal(
         replica_fc1_scales, expected_fc1_scales
     ) and bitwise_equal(replica_fc2_scales, expected_fc2_scales)
-    assert (
-        data_ok and scales_ok
-    ), f"weight_sync bitwise mismatch on rank {dist.get_rank()}"
+    assert data_ok and scales_ok, (
+        f"weight_sync bitwise mismatch on rank {dist.get_rank()}"
+    )
+
+    external_p2l, external_l2p, external_counts = make_external_placement(
+        manager, args, layer_id
+    )
+    if manager.nvl_domain_size > 1 and manager.num_local_redundant_experts > 0:
+        assert not torch.equal(external_p2l, manager.physical_to_logical_map[layer_id])
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    external_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    transferred = manager.transfer(
+        layer_id,
+        external_p2l,
+        external_l2p,
+        external_counts,
+    )
+    assert transferred.buffers is staging
+    transferred.current_stream_wait()
+    assert bitwise_equal(replica, external_expected[0]), (
+        f"external-placement weight_sync data mismatch on rank {dist.get_rank()}"
+    )
+    assert bitwise_equal(replica_fc1_scales, external_expected[1]) and bitwise_equal(
+        replica_fc2_scales, external_expected[2]
+    ), f"external-placement weight_sync scale mismatch on rank {dist.get_rank()}"
+
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    compatibility_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    compatibility_event = manager.weight_sync_from_placement(
+        layer_id,
+        external_p2l,
+        external_l2p,
+        external_counts,
+        async_finish=True,
+    )
+    compatibility_event.current_stream_wait()
+    assert bitwise_equal(replica, compatibility_expected[0])
+    assert bitwise_equal(replica_fc1_scales, compatibility_expected[1])
+    assert bitwise_equal(replica_fc2_scales, compatibility_expected[2])
+
+    # A previous transfer event is only an additional dependency: maps cloned on
+    # the current producer stream must also be visible to the communication stream.
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    chained_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    producer_stream = torch.cuda.Stream()
+    producer_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer_stream):
+        produced_p2l = external_p2l.clone()
+        produced_l2p = external_l2p.clone()
+        produced_counts = external_counts.clone()
+        chained_transfer = manager.transfer(
+            layer_id,
+            produced_p2l,
+            produced_l2p,
+            produced_counts,
+            previous_event=compatibility_event,
+        )
+    chained_transfer.current_stream_wait()
+    assert bitwise_equal(replica, chained_expected[0])
+    assert bitwise_equal(replica_fc1_scales, chained_expected[1])
+    assert bitwise_equal(replica_fc2_scales, chained_expected[2])
+
+    # Placement producers may deliberately share UltraEP's communication stream
+    # so that placement and transfer remain one ordered chain.  This must not
+    # insert a self-stream wait, and weights/scales must remain bitwise correct.
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    same_stream_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    comm_stream = manager.get_comm_stream()
+    comm_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(comm_stream):
+        same_stream_p2l = external_p2l.clone()
+        same_stream_l2p = external_l2p.clone()
+        same_stream_counts = external_counts.clone()
+        same_stream_transfer = manager.transfer(
+            layer_id,
+            same_stream_p2l,
+            same_stream_l2p,
+            same_stream_counts,
+        )
+    same_stream_transfer.current_stream_wait()
+    assert bitwise_equal(replica, same_stream_expected[0])
+    assert bitwise_equal(replica_fc1_scales, same_stream_expected[1])
+    assert bitwise_equal(replica_fc2_scales, same_stream_expected[2])
+
+    # Outgoing completion avoids the standalone NVSHMEM barrier. The explicit
+    # incoming wait acquires every NVL-domain sender epoch before staging reads.
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    outgoing_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    if dist.get_rank() == 0:
+        print("  outgoing transfer: launch", flush=True)
+    outgoing_transfer = manager.transfer(
+        layer_id,
+        external_p2l,
+        external_l2p,
+        external_counts,
+        completion_scope="outgoing",
+    )
+    assert outgoing_transfer.completion_scope == "outgoing"
+    assert outgoing_transfer.transfer_epoch is not None
+    outgoing_transfer.current_stream_wait()
+    if dist.get_rank() == 0:
+        print("  outgoing transfer: local completion", flush=True)
+    outgoing_transfer.current_stream_wait_for_incoming()
+    torch.cuda.synchronize()
+    if dist.get_rank() == 0:
+        print("  outgoing transfer: incoming completion", flush=True)
+    assert bitwise_equal(replica, outgoing_expected[0])
+    assert bitwise_equal(replica_fc1_scales, outgoing_expected[1])
+    assert bitwise_equal(replica_fc2_scales, outgoing_expected[2])
+
+    # Exact epochs are reusable after every rank has consumed the prior
+    # staging data and entered an all-rank rendezvous.
+    dist.barrier()
+    randomize_tensor(replica)
+    randomize_tensor(replica_fc1_scales)
+    randomize_tensor(replica_fc2_scales)
+    next_outgoing_expected = expected_replica_weights(
+        manager,
+        args,
+        layer_id,
+        replica.clone(),
+        replica_fc1_scales.clone(),
+        replica_fc2_scales.clone(),
+        external_p2l,
+        external_l2p,
+    )
+    next_outgoing_transfer = manager.transfer(
+        layer_id,
+        external_p2l,
+        external_l2p,
+        external_counts,
+        completion_scope="outgoing",
+    )
+    next_outgoing_transfer.current_stream_wait_for_incoming()
+    torch.cuda.synchronize()
+    assert bitwise_equal(replica, next_outgoing_expected[0])
+    assert bitwise_equal(replica_fc1_scales, next_outgoing_expected[1])
+    assert bitwise_equal(replica_fc2_scales, next_outgoing_expected[2])
 
     def sync_once():
         manager.weight_sync(layer_id, async_finish=False)
@@ -754,10 +1098,12 @@ def main():
     )
 
     try:
+        run_load_collection(manager, args)
         for ratio in args.imbalance_ratios:
             run_case(manager, args, ratio)
     finally:
-        manager.destroy()
+        manager.close()
+        manager.close()
         dist.destroy_process_group()
 
 

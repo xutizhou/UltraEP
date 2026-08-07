@@ -38,6 +38,18 @@ inline void* ptr(void* local_ptr, int pe) {
     return nvshmem_ptr(local_ptr, pe);
 }
 
+inline void quiet(cudaStream_t stream) {
+    nvshmemx_quiet_on_stream(stream);
+}
+
+inline void signal_set(uint64_t* signal, uint64_t value, int pe, cudaStream_t stream) {
+    nvshmemx_signal_op_on_stream(signal, value, NVSHMEM_SIGNAL_SET, pe, stream);
+}
+
+inline void signal_wait_until(uint64_t* signal, int cmp, uint64_t value, cudaStream_t stream) {
+    nvshmemx_signal_wait_until_on_stream(signal, cmp, value, stream);
+}
+
 inline void barrier(const bool with_cpu_sync = false, const std::optional<cudaStream_t>& stream_opt = std::nullopt) {
     // Wait all streams to finish on this GPU
     if (with_cpu_sync)
