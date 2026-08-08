@@ -503,6 +503,46 @@ class Manager:
             )
             return EventHandle(event)
 
+    def weight_sync_from_placement(
+        self,
+        layer_id: int,
+        physical_to_logical_map: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_counts: torch.Tensor,
+        previous_event: Optional[EventHandle] = None,
+        async_finish: bool = False,
+    ) -> EventHandle:
+        """Synchronize replicas using placement tensors supplied by the caller."""
+
+        destinations = (
+            self._physical_to_logical_map[layer_id],
+            self._logical_to_physical_map[layer_id],
+            self._logical_replica_counts[layer_id],
+        )
+        sources = (
+            physical_to_logical_map,
+            logical_to_physical_map,
+            logical_replica_counts,
+        )
+        for source, destination in zip(sources, destinations, strict=True):
+            if not isinstance(source, torch.Tensor):
+                raise TypeError("placement values must be torch.Tensor objects")
+            if source.shape != destination.shape:
+                raise ValueError(
+                    f"placement shape {tuple(source.shape)} does not match "
+                    f"{tuple(destination.shape)}"
+                )
+            destination.copy_(source)
+
+        event = self.weight_sync(
+            layer_id,
+            previous_event=previous_event,
+            async_finish=async_finish,
+        )
+        if not async_finish:
+            dist.barrier(group=self.group)
+        return event
+
     def set_weight_sync_plan_mode(self, plan_mode: str):
         normalized = plan_mode.lower().replace("_", "")
         mode_ids = {"direct": 0, "adaptive": 1, "adaptiverelay": 1, "forcerelay": 2}
