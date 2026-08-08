@@ -1200,6 +1200,12 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
         stream_wait(comm_stream, relay_stream);
     }
 
+    // In inference, consumers may read replica buffers immediately after the
+    // returned event. Fence remote puts so that event covers incoming writes.
+    if (!is_train) {
+        nvshmem::barrier(false, comm_stream.stream());
+    }
+
     // Wait streams
     if (async) {
         event = EventHandle(comm_stream);
@@ -1208,6 +1214,85 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
     }
 
     return event;
+}
+
+std::tuple<torch::Tensor, EventHandle> Manager::all_gather_loads(
+    torch::Tensor& local_loads) {
+    EP_HOST_ASSERT(is_available());
+    EP_HOST_ASSERT(local_loads.is_cuda() && local_loads.is_contiguous());
+    EP_HOST_ASSERT(local_loads.dtype() == torch::kInt32);
+    EP_HOST_ASSERT(local_loads.numel() == num_global_logical_experts);
+
+    const auto compute_stream = at::cuda::getCurrentCUDAStream();
+    stream_wait(comm_stream, compute_stream);
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(local_expert_loads,
+                                       local_loads.data_ptr<int32_t>(),
+                                       num_global_logical_experts * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice,
+                                       comm_stream.stream()));
+    nvshmem::int32_fcollect(expert_loads_per_rank,
+                            local_expert_loads,
+                            num_global_logical_experts,
+                            comm_stream.stream());
+    auto gathered = make_tensor_from_buffer(
+        expert_loads_per_rank,
+        {runtime::num_ranks, num_global_logical_experts},
+        torch::kInt32,
+        torch::Device(torch::kCUDA, runtime::device_id));
+    return {gathered, EventHandle(comm_stream)};
+}
+
+void Manager::materialize_replicas(torch::Tensor& fc1_weights,
+                                   torch::Tensor& fc2_weights,
+                                   torch::Tensor& fc1_weight_scales,
+                                   torch::Tensor& fc2_weight_scales) {
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const auto copy_rows = [&](torch::Tensor& destination,
+                               void* source,
+                               const int64_t row_numel,
+                               const int64_t source_pitch_bytes,
+                               const int element_bytes) {
+        EP_HOST_ASSERT(destination.is_cuda() && destination.is_contiguous());
+        EP_HOST_ASSERT(destination.element_size() == element_bytes);
+        EP_HOST_ASSERT(destination.numel() >=
+                       static_cast<int64_t>(num_local_physical_experts) * row_numel);
+        const int64_t row_bytes = checked_num_bytes(row_numel, element_bytes);
+        auto* destination_bytes = reinterpret_cast<uint8_t*>(destination.data_ptr()) +
+            static_cast<int64_t>(num_local_master_experts) * row_bytes;
+        CUDA_RUNTIME_CHECK(cudaMemcpy2DAsync(destination_bytes,
+                                             row_bytes,
+                                             source,
+                                             source_pitch_bytes,
+                                             row_bytes,
+                                             num_local_redundant_experts,
+                                             cudaMemcpyDeviceToDevice,
+                                             stream.stream()));
+    };
+
+    copy_rows(fc1_weights,
+              local_replica_weight_buffer,
+              expert_fc1_numel,
+              checked_num_bytes(expert_total_numel, weight_data_element_bytes),
+              weight_data_element_bytes);
+    copy_rows(fc2_weights,
+              reinterpret_cast<uint8_t*>(local_replica_weight_buffer) +
+                  checked_num_bytes(expert_fc1_numel, weight_data_element_bytes),
+              expert_fc2_numel,
+              checked_num_bytes(expert_total_numel, weight_data_element_bytes),
+              weight_data_element_bytes);
+    if (expert_weight_scale_total_numel > 0) {
+        copy_rows(fc1_weight_scales,
+                  local_replica_weight_scale_buffer,
+                  expert_fc1_weight_scale_numel,
+                  expert_weight_scale_stride_bytes,
+                  weight_scale_element_bytes);
+        copy_rows(fc2_weight_scales,
+                  reinterpret_cast<uint8_t*>(local_replica_weight_scale_buffer) +
+                      expert_weight_scale_fc2_offset_bytes,
+                  expert_fc2_weight_scale_numel,
+                  expert_weight_scale_stride_bytes,
+                  weight_scale_element_bytes);
+    }
 }
 
 }  // namespace ultra_ep

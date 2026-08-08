@@ -503,6 +503,86 @@ class Manager:
             )
             return EventHandle(event)
 
+    def transfer_from_placement(
+        self,
+        layer_id: int,
+        fc1_weights: torch.Tensor,
+        fc2_weights: torch.Tensor,
+        physical_to_logical_map: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_counts: torch.Tensor,
+        fc1_weight_scales: Optional[torch.Tensor] = None,
+        fc2_weight_scales: Optional[torch.Tensor] = None,
+    ) -> EventHandle:
+        """P2P the current layer through staging and materialize replica rows."""
+
+        real_lid = self._real_layer_id(layer_id)
+        if self.local_master_fc1_weight_ptr_pool[real_lid] is None:
+            masters = slice(0, self.num_local_master_experts)
+            self.construct_local_master_ptr_pool(
+                real_lid,
+                list(fc1_weights[masters]),
+                list(fc2_weights[masters]),
+                fc1_weight_scales=(
+                    list(fc1_weight_scales[masters])
+                    if fc1_weight_scales is not None
+                    else None
+                ),
+                fc2_weight_scales=(
+                    list(fc2_weight_scales[masters])
+                    if fc2_weight_scales is not None
+                    else None
+                ),
+            )
+
+        sources = (
+            physical_to_logical_map,
+            logical_to_physical_map,
+            logical_replica_counts,
+        )
+        destinations = (
+            self._physical_to_logical_map[layer_id],
+            self._logical_to_physical_map[layer_id],
+            self._logical_replica_counts[layer_id],
+        )
+        for source, destination in zip(sources, destinations, strict=True):
+            if source.shape != destination.shape:
+                raise ValueError(
+                    f"placement shape {tuple(source.shape)} does not match "
+                    f"{tuple(destination.shape)}"
+                )
+            destination.copy_(source)
+
+        transfer_ready = self.weight_sync(layer_id, async_finish=True)
+        transfer_ready.current_stream_wait()
+
+        empty = fc1_weights.new_empty(0)
+        self.runtime.materialize_replicas(
+            fc1_weights,
+            fc2_weights,
+            fc1_weight_scales if fc1_weight_scales is not None else empty,
+            fc2_weight_scales if fc2_weight_scales is not None else empty,
+        )
+        keep_alive = tuple(
+            tensor
+            for tensor in (
+                fc1_weights,
+                fc2_weights,
+                fc1_weight_scales,
+                fc2_weight_scales,
+            )
+            if tensor is not None
+        )
+        return EventHandle(_C.EventHandle(), extra_tensors=keep_alive)
+
+    def all_gather_loads(
+        self, local_loads: torch.Tensor
+    ) -> tuple[torch.Tensor, EventHandle]:
+        """Collect one logical-load vector from every EP rank."""
+
+        gathered, event = self.runtime.all_gather_loads(local_loads)
+        return gathered, EventHandle(event, extra_tensors=(local_loads, gathered))
+
     def set_weight_sync_plan_mode(self, plan_mode: str):
         normalized = plan_mode.lower().replace("_", "")
         mode_ids = {"direct": 0, "adaptive": 1, "adaptiverelay": 1, "forcerelay": 2}

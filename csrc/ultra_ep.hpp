@@ -260,6 +260,12 @@ public:
                                            torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
                                            std::optional<EventHandle>& previous_event,
                                            bool async);
+    void materialize_replicas(torch::Tensor& fc1_weights,
+                              torch::Tensor& fc2_weights,
+                              torch::Tensor& fc1_weight_scales,
+                              torch::Tensor& fc2_weight_scales);
+    std::tuple<torch::Tensor, EventHandle> all_gather_loads(
+        torch::Tensor& local_loads);
 
     // Update expert placement for a single layer based on real-time load statistics.
     // routing_map: [num_tokens, num_global_logical_experts], bool, logical routing map.
@@ -402,6 +408,8 @@ static void register_apis(pybind11::module_& m) {
              pybind11::arg("local_master_fc2_weight_scale_ptr_tensor"),
              pybind11::arg("previous_event"),
              pybind11::arg("async_finish"))
+        .def("materialize_replicas", &Manager::materialize_replicas)
+        .def("all_gather_loads", &Manager::all_gather_loads)
         .def("set_weight_sync_plan_mode", &Manager::set_weight_sync_plan_mode)
         .def("set_grad_reduce_deterministic", &Manager::set_grad_reduce_deterministic)
         .def("get_comm_stream", &Manager::get_comm_stream)
